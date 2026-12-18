@@ -2761,10 +2761,99 @@ body.admin-mode .wardrobe-global-add-btn { display: inline-block; align-self: fl
 
 /* ============ Photo → Errands ============ */
 
+/* The card keeps one height from start to finish. The photo fills whatever the lines don't need,
+   so as lines arrive the photo gives way and nothing jumps; a long list scrolls on its own and
+   the button stays in reach. */
+.shop-photo-overlay-content {
+  display: flex;
+  flex-direction: column;
+  height: min(620px, 86dvh);
+  overflow: hidden;
+}
+
+.shop-photo-overlay-content .outfit-prompt-echo {
+  line-height: 1.5;
+  min-height: 1.5em; /* its line is held until the title is read */
+  margin-bottom: 12px;
+}
+
+.shop-photo-frame {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 104px;
+  display: flex;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.shop-photo-frame img {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  object-fit: cover;
+  transition: filter 0.9s ease;
+}
+
+/* While it's being read: the photo dims and an amber light passes down it, like a lamp over a
+   page. When the reading ends the light goes and the photo comes back to full. */
+.shop-photo-frame.is-reading img {
+  filter: brightness(0.55);
+}
+
+.shop-photo-frame.is-reading::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to bottom,
+    rgba(212, 144, 42, 0) 35%,
+    rgba(212, 144, 42, 0.28) 70%,
+    rgba(255, 226, 180, 0.6) 97%,
+    rgba(255, 240, 214, 0.95) 99%,
+    rgba(255, 240, 214, 0) 100%);
+  animation: photoRead 2.6s linear infinite;
+}
+
+@keyframes photoRead {
+  from { transform: translateY(-100%); }
+  to   { transform: translateY(65%); }
+}
+
+.shop-photo-lines {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 8px -8px 0;
+  padding: 0 8px 20px;
+  /* The last bit fades, so a list that goes on looks like it does; the padding clears the last row */
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+}
+
+/* Each line opens from nothing as it's read, so the photo above yields smoothly */
+.shop-photo-items li {
+  display: grid;
+  animation: shopLineIn 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes shopLineIn {
+  from { max-height: 0; opacity: 0; }
+  to   { max-height: 64px; opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shop-photo-items li { animation: none; }
+  .shop-photo-frame img { transition: none; }
+  .shop-photo-frame.is-reading::after { animation: none; background: rgba(212, 144, 42, 0.28); }
+}
+
 /* Review card: one row per line to buy, the whole row toggles its checkbox (44px tall) */
 .shop-photo-items {
   list-style: none;
-  margin: 0 0 8px;
+  margin: 0;
   padding: 0;
 }
 
@@ -2808,11 +2897,11 @@ body.admin-mode .wardrobe-global-add-btn { display: inline-block; align-self: fl
   font-style: italic;
   font-size: 0.95rem;
   color: rgba(240, 232, 224, 0.72);
-  margin: 8px 0 20px;
+  margin: 12px 0 0;
 }
 
 .shop-photo-overlay-content .overlay-actions {
-  margin-top: 24px;
+  margin-top: 12px;
 }
 
 /* Errand with a swap: the text and its swap line stack in one column */

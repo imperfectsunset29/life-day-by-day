@@ -17,9 +17,9 @@ function authHeaders() {
   if (adminPassword) h['X-Admin-Password'] = adminPassword;
   return h;
 }
-async function apiFetch(url, options = {}) {
+async function apiFetch(url, { quiet = false, ...options } = {}) {
   options.headers = authHeaders();
-  const isWrite = options.method && options.method !== 'GET';
+  const isWrite = !quiet && options.method && options.method !== 'GET'; // quiet: a POST that saves nothing
   let res;
   try {
     res = await fetch(url, options);
@@ -1496,65 +1496,132 @@ async function useSwap(id) {
 // A photo (a recipe, a screenshot of a text asking for razors, a handwritten list; up to 4)
 // is read into lines to buy. The review card shows them ticked, pantry staples (recipes only)
 // unticked below; only ticked lines are added. Photos are never saved.
+// The wait is the reading itself: your photo fills the card with an amber light passing down it,
+// and each line drops in below the moment it's read, the photo giving up the room it needs.
 let shopTitle = '';
 let shopLines = []; // [{ text, staple, swap, chosen }]
+let shopReading = null; // AbortController while a photo is being read
 
 async function readShopPhoto(files) {
   if (!files.length) return;
-  shopTitle = '';
-  shopLines = [];
-  const addBtn = document.getElementById('shop-photo-add-btn');
+  closeShopPhoto(); // stops an earlier reading, if one is still going
+  const photos = [...files].slice(0, 4);
+  const reading = shopReading = new AbortController();
+  const frame = document.getElementById('shop-photo-frame');
   const errorEl = document.getElementById('shop-photo-error');
-  errorEl.classList.add('hidden');
-  renderShopReview();
-  document.getElementById('shop-photo-overlay').classList.remove('hidden');
-  addBtn.classList.add('is-waiting'); // waiting is wordless: the button keeps its label
-  addBtn.disabled = true;
 
+  setShopTitle('');
+  shopLines = [];
+  document.getElementById('shop-photo-items').innerHTML = '';
+  document.getElementById('shop-photo-pantry').innerHTML = '';
+  document.getElementById('shop-photo-pantry-label').classList.add('hidden');
+  errorEl.classList.add('hidden');
+  photos.forEach(f => {
+    const img = document.createElement('img');
+    img.alt = '';
+    img.src = URL.createObjectURL(f); // shown straight from the phone, before anything is sent
+    frame.appendChild(img);
+  });
+  frame.classList.add('is-reading');
+  document.getElementById('shop-photo-lines').setAttribute('aria-busy', 'true');
+  updateShopAddBtn();
+  document.getElementById('shop-photo-overlay').classList.remove('hidden');
+
+  let error = '';
   try {
-    const photos = await Promise.all([...files].slice(0, 4).map(async f => {
+    const sent = await Promise.all(photos.map(async f => {
       const dataUri = await resizeImageForStorage(f, 1568, 0.85); // sharp enough for small print
       return { image: dataUri.split(',')[1], mimeType: 'image/jpeg' };
     }));
-    const res = await apiFetch(`${API}/shopping/read-photo`, { method: 'POST', body: JSON.stringify({ photos }) });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Reading failed');
-    shopTitle = data.title || '';
-    shopLines = (data.items || []).map(i => ({ ...i, chosen: !i.staple }));
-    if (!shopLines.length) {
-      errorEl.textContent = "Couldn't find anything to buy in that photo.";
-      errorEl.classList.remove('hidden');
-    }
+    // quiet: nothing is being saved, so a failure is the card's to tell, not "Didn't save"
+    const res = await apiFetch(`${API}/shopping/read-photo`, {
+      method: 'POST', body: JSON.stringify({ photos: sent }), signal: reading.signal, quiet: true
+    });
+    if (!res.ok) throw new Error((await res.json()).error || 'Reading failed');
+    let finished = false;
+    await readJsonLines(res, msg => {
+      if (reading.signal.aborted) return;
+      if (msg.error) throw new Error(msg.error);
+      if (msg.title) setShopTitle(msg.title);
+      if (msg.item) addShopLine(msg.item);
+      if (msg.done) finished = true;
+    });
+    if (!finished) throw new Error('The answer was cut short');
+    if (!shopLines.length) error = "Couldn't find anything to buy in that photo.";
   } catch (err) {
+    if (reading.signal.aborted) return; // closed, or another photo took its place
     console.error('Shopping photo reading failed:', err);
-    errorEl.textContent = "Couldn't read that. Try another photo.";
-    errorEl.classList.remove('hidden');
-  } finally {
-    addBtn.classList.remove('is-waiting');
-    renderShopReview();
+    error = shopLines.length ? "Couldn't read the rest." : "Couldn't read that. Try another photo.";
+  }
+  if (reading.signal.aborted) return;
+  shopReading = null;
+  frame.classList.remove('is-reading');
+  document.getElementById('shop-photo-lines').removeAttribute('aria-busy');
+  errorEl.textContent = error;
+  errorEl.classList.toggle('hidden', !error);
+  updateShopAddBtn();
+}
+
+// Reads an answer that arrives as one JSON object per line, handing over each as it lands
+async function readJsonLines(res, onMessage) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let rest = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    const lines = (rest + decoder.decode(value, { stream: true })).split('\n');
+    rest = lines.pop();
+    lines.filter(Boolean).forEach(l => onMessage(JSON.parse(l)));
   }
 }
 
-function renderShopReview() {
-  document.getElementById('shop-photo-title').textContent = shopTitle;
-  const row = (line, i) => `
-    <li><button class="shop-photo-item${line.chosen ? ' chosen' : ''}" data-shop-index="${i}">
+function setShopTitle(title) {
+  shopTitle = title;
+  document.getElementById('shop-photo-title').textContent = title;
+}
+
+function addShopLine(item) {
+  const line = { ...item, chosen: !item.staple };
+  const li = document.createElement('li');
+  li.innerHTML = `
+    <button class="shop-photo-item${line.chosen ? ' chosen' : ''}" data-shop-index="${shopLines.length}" aria-pressed="${line.chosen}">
       <span class="task-checkbox${line.chosen ? ' checked' : ''}"></span>
       <span class="shop-photo-item-text">${escapeHtml(line.text)}</span>
-    </button></li>`;
-  const toBuy = shopLines.map((l, i) => [l, i]).filter(([l]) => !l.staple);
-  const pantry = shopLines.map((l, i) => [l, i]).filter(([l]) => l.staple);
-  document.getElementById('shop-photo-items').innerHTML = toBuy.map(([l, i]) => row(l, i)).join('');
-  document.getElementById('shop-photo-pantry').innerHTML = pantry.map(([l, i]) => row(l, i)).join('');
-  document.getElementById('shop-photo-pantry-label').classList.toggle('hidden', !pantry.length);
-  const addBtn = document.getElementById('shop-photo-add-btn');
-  if (!addBtn.classList.contains('is-waiting')) addBtn.disabled = !shopLines.some(l => l.chosen);
+    </button>`;
+  shopLines.push(line);
+  document.getElementById(line.staple ? 'shop-photo-pantry' : 'shop-photo-items').appendChild(li);
+  if (line.staple) document.getElementById('shop-photo-pantry-label').classList.remove('hidden');
+}
+
+function toggleShopLine(btn) {
+  const line = shopLines[Number(btn.dataset.shopIndex)];
+  line.chosen = !line.chosen;
+  btn.classList.toggle('chosen', line.chosen);
+  btn.setAttribute('aria-pressed', line.chosen);
+  btn.querySelector('.task-checkbox').classList.toggle('checked', line.chosen);
+  updateShopAddBtn();
+}
+
+// Ready only once everything is read, so half a list can't be added by accident
+function updateShopAddBtn() {
+  document.getElementById('shop-photo-add-btn').disabled = !!shopReading || !shopLines.some(l => l.chosen);
+}
+
+function closeShopPhoto() {
+  if (shopReading) shopReading.abort();
+  shopReading = null;
+  const frame = document.getElementById('shop-photo-frame');
+  frame.querySelectorAll('img').forEach(img => URL.revokeObjectURL(img.src));
+  frame.innerHTML = '';
+  frame.classList.remove('is-reading');
+  document.getElementById('shop-photo-overlay').classList.add('hidden');
 }
 
 async function addShopLinesToErrands() {
   const chosen = shopLines.filter(l => l.chosen).map(({ text, swap }) => ({ text, swap }));
   if (!chosen.length) return;
-  document.getElementById('shop-photo-overlay').classList.add('hidden');
+  closeShopPhoto();
   await apiFetch(`${API}/shopping/from-photo`, { method: 'POST', body: JSON.stringify({ title: shopTitle, items: chosen }) });
   shopLines = [];
   await loadTasks();
@@ -3140,15 +3207,12 @@ document.getElementById('shop-photo-input').addEventListener('change', e => {
   readShopPhoto([...e.target.files]);
   e.target.value = ''; // so the same photo can be picked again
 });
-document.getElementById('shop-photo-items').parentElement.addEventListener('click', e => {
+document.getElementById('shop-photo-lines').addEventListener('click', e => {
   const btn = e.target.closest('.shop-photo-item');
-  if (!btn) return;
-  const line = shopLines[Number(btn.dataset.shopIndex)];
-  line.chosen = !line.chosen;
-  renderShopReview();
+  if (btn) toggleShopLine(btn);
 });
 document.getElementById('shop-photo-add-btn').addEventListener('click', addShopLinesToErrands);
-document.getElementById('shop-photo-x-btn').addEventListener('click', () => document.getElementById('shop-photo-overlay').classList.add('hidden'));
+document.getElementById('shop-photo-x-btn').addEventListener('click', closeShopPhoto);
 document.getElementById('outfit-photo-btn').addEventListener('click', () => document.getElementById('outfit-photo-input').click());
 document.getElementById('outfit-photo-input').addEventListener('change', e => {
   attachOutfitPhoto(e.target.files[0]);

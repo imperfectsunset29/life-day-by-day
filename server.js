@@ -1649,14 +1649,45 @@ const SHOP_PHOTO_RULES = `You turn photos into a shopping list. A photo may be a
 - "title" says in a few lowercase words what the photo is: the recipe's name ("pork larb"), or the source ("text from mom", "handwritten list"). "" if unclear.
 - If there's nothing to buy, return no items and an empty title.`;
 
+// The answer is JSON that arrives a few letters at a time. These pull out what's already
+// complete: the title, and every finished { text, staple, swap } (one still being written is left).
+const JSON_STRING = '"(?:\\\\.|[^"\\\\])*"';
+
+function titleSoFar(json) {
+  const m = json.match(new RegExp(`"title"\\s*:\\s*(${JSON_STRING})`));
+  return m ? JSON.parse(m[1]).trim().slice(0, 80) : null;
+}
+
+function shopLinesSoFar(json) {
+  const start = json.search(/"items"\s*:\s*\[/);
+  if (start < 0) return [];
+  return (json.slice(start).match(new RegExp(`\\{(?:[^{}"]|${JSON_STRING})*\\}`, 'g')) || [])
+    .map(o => JSON.parse(o))
+    .map(i => ({ text: String(i.text).trim().slice(0, 120), staple: !!i.staple, swap: String(i.swap || '').trim().slice(0, 120) }));
+}
+
+// Answers one JSON object per line, as things are read, so the card fills while you watch:
+// { title }, then { item } for each line to buy, then { done } (or { error }).
 app.post('/api/shopping/read-photo', requireAdmin, async (req, res) => {
   if (!anthropic) return res.status(503).json({ error: 'AI not configured — set ANTHROPIC_API_KEY' });
   const photos = (Array.isArray(req.body.photos) ? req.body.photos : []).map(p => uploadedPhotoFrom({ photo: p })).filter(Boolean).slice(0, 4);
   if (!photos.length) return res.status(400).json({ error: 'No photo provided' });
+
+  // Closing the card stops the reading
+  const stop = new AbortController();
+  res.on('close', () => stop.abort());
+  const send = (obj) => {
+    if (!res.headersSent) {
+      res.set({ 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
+    }
+    res.write(JSON.stringify(obj) + '\n');
+  };
+
   try {
-    const message = await anthropic.beta.messages.create({
+    const stream = await anthropic.beta.messages.create({
       model: 'claude-opus-5-5',
       max_tokens: 8000,
+      stream: true,
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
       output_config: { effort: 'low', format: { type: 'json_schema', schema: SHOP_PHOTO_SCHEMA } },
@@ -1668,16 +1699,34 @@ app.post('/api/shopping/read-photo', requireAdmin, async (req, res) => {
           { type: 'text', text: 'Make the shopping list from these photos.' }
         ]
       }]
-    });
-    if (message.stop_reason === 'refusal') throw new Error('declined the request');
-    const result = JSON.parse(message.content.find(b => b.type === 'text').text);
-    const items = result.items
-      .map(i => ({ text: String(i.text).trim().slice(0, 120), staple: !!i.staple, swap: String(i.swap || '').trim().slice(0, 120) }))
-      .filter(i => i.text);
-    res.json({ title: String(result.title || '').trim().slice(0, 80), items });
+    }, { signal: stop.signal });
+
+    let json = '';
+    let titleSent = false;
+    let linesSent = 0;
+    let stopReason = null;
+    for await (const event of stream) {
+      if (event.type === 'message_delta') stopReason = event.delta.stop_reason || stopReason;
+      if (event.type !== 'content_block_delta' || event.delta.type !== 'text_delta') continue;
+      json += event.delta.text; // if another model takes over midway, it carries on from this text
+      if (!titleSent) {
+        const title = titleSoFar(json);
+        if (title !== null) { send({ title }); titleSent = true; }
+      }
+      if (!event.delta.text.includes('}')) continue; // a line only finishes on a closing brace
+      const lines = shopLinesSoFar(json);
+      for (const item of lines.slice(linesSent)) if (item.text) send({ item });
+      linesSent = lines.length;
+    }
+    if (stopReason !== 'end_turn') throw new Error(`stopped early (${stopReason})`);
+    send({ done: true });
+    res.end();
   } catch (err) {
+    if (stop.signal.aborted) return; // the card was closed; nobody is listening
     console.error('Shopping photo reading failed:', err);
-    res.status(500).json({ error: friendlyAnthropicError(err) });
+    if (!res.headersSent) return res.status(500).json({ error: friendlyAnthropicError(err) });
+    send({ error: friendlyAnthropicError(err) });
+    res.end();
   }
 });
 
